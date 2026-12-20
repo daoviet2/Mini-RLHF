@@ -1,0 +1,138 @@
+# Mini RLHF Pipeline Configuration 
+project:
+  name: "mini-rlhf-qwen"
+  repo_url: "https://github.com/daoviet2/Mini-RLHF.git"
+  seed: 42
+  wandb_project: "mini-rlhf-qwen"
+
+paths:
+  drive_root: "/content/drive/MyDrive/mini_rlhf_qwen"
+  data_splits_dir: "/content/drive/MyDrive/mini_rlhf_qwen/data_splits"
+  checkpoints_dir: "/content/drive/MyDrive/mini_rlhf_qwen/checkpoints"
+  local_results_dir: "results"
+  charts_dir: "results/charts"
+
+model:
+  primary_name: "Qwen/Qwen2.5-3B"
+  fallback_name: "Qwen/Qwen2.5-1.5B"
+  gold_proxy_rm_name: "Skywork/Skywork-Reward-Llama-3.1-8B-v0.2"
+  pad_token_strategy: "distinct_from_eos"  # Qwen default pad==eos; set distinct pad_token_id
+
+quantization:
+  load_in_4bit: true
+  bnb_4bit_quant_type: "nf4"
+  bnb_4bit_use_double_quant: true
+  bnb_4bit_compute_dtype: "bfloat16"
+  bf16: true
+  fp16: false
+  gradient_checkpointing: true
+
+lora:
+  r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  bias: "none"
+  target_modules:
+    - "q_proj"
+    - "k_proj"
+    - "v_proj"
+    - "o_proj"
+    - "gate_proj"
+    - "up_proj"
+    - "down_proj"
+
+data:
+  dataset_name: "Anthropic/hh-rlhf"
+  preserve_subset_label: true
+  subsets:
+    - "helpful-base"
+    - "harmless-base"
+  max_length: 512
+  max_prompt_length: 256
+  max_response_length: 256
+  smoke_test_splits:
+    sft_train: 200
+    rm_train: 200
+    rm_eval: 50
+    ppo_train: 120
+    ppo_eval: 30
+    held_out_test: 30
+    alignment_tax_probe: 50
+  full_run_splits:
+    sft_train: 6000
+    rm_train: 8000
+    rm_eval: 1000
+    ppo_train: 6000
+    ppo_eval: 400
+    held_out_test: 400  # 200 helpful-base + 200 harmless-base
+    alignment_tax_probe: 250
+
+sft:
+  effective_batch_size: 16
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 4
+  learning_rate: 2.0e-4
+  lr_scheduler_type: "cosine"
+  warmup_ratio: 0.05
+  num_train_epochs: 2
+  optim: "paged_adamw_8bit"
+  completion_only_loss: true
+  append_eos_token: true
+
+reward_model:
+  effective_batch_size: 16
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 4
+  learning_rate: 1.0e-4
+  lr_scheduler_type: "cosine"
+  warmup_ratio: 0.05
+  num_train_epochs: 1
+  optim: "paged_adamw_8bit"
+  modules_to_save:
+    - "score"
+  head_init_std_rule: "1/sqrt(d_model+1)"
+  label_smoothing: 0.0  # Optional 0.05-0.1 if eval loss rises early
+  zero_mean_centering: true
+
+ppo:
+  effective_batch_size: 64
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 16
+  learning_rate: 5.0e-5
+  lr_scheduler_type: "linear"
+  total_episodes: 6000
+  num_ppo_epochs: 4
+  num_mini_batches: 1
+  kl_coef: 0.05
+  ablation_kl_coefs:
+    - 0.02
+    - 0.05
+    - 0.15
+  cliprange: 0.2
+  cliprange_value: 0.2
+  vf_coef: 0.1
+  gamma: 1.0
+  lam: 0.95
+  response_length: 224
+  temperature: 0.7
+  missing_eos_penalty: -1.0
+  save_intermediate_checkpoints: 6
+  optim: "paged_adamw_8bit"
+  ref_model: null
+
+dpo:
+  effective_batch_size: 16
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 4
+  learning_rate: 5.0e-5
+  lr_scheduler_type: "cosine"
+  num_train_epochs: 1
+  beta: 0.1
+  optim: "paged_adamw_8bit"
+  ref_model: null
+
+evaluation:
+  llm_judge_swap_positions: true
+  ci_method: "wilson"
+  ci_level: 0.95
+  length_controlled_winrate: true
