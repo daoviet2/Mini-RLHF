@@ -44,6 +44,7 @@ lora:
 data:
   dataset_name: "Anthropic/hh-rlhf"
   preserve_subset_label: true
+  sft_preferred_subset: "helpful-base"
   subsets:
     - "helpful-base"
     - "harmless-base"
