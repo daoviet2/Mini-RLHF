@@ -9,6 +9,7 @@ from torch import nn
 from src.reward_utils import (
     apply_zero_mean_centering,
     compute_mean_reward_and_center,
+    compute_per_token_reward_logits,
     ensure_distinct_pad_token,
     extract_eos_rewards,
     find_first_eos_indices,
@@ -58,6 +59,31 @@ class MockRewardModel(nn.Module):
         hidden = torch.ones((batch_size, seq_len, self.score.in_features), dtype=torch.float32)
         logits = self.score(hidden)
         return type("Out", (), {"logits": logits})()
+
+
+class MockPooledHFRewardModel(nn.Module):
+    """Simulates Qwen2ForSequenceClassification returning pooled (B, 1) logits from forward()."""
+
+    base_model_prefix = "model"
+
+    def __init__(self, hidden_size: int = 16) -> None:
+        super().__init__()
+        self.config = type("Cfg", (), {"pad_token_id": None})()
+        self.score = nn.Linear(hidden_size, 1, bias=False)
+        with torch.no_grad():
+            self.score.weight.fill_(0.25)
+        self.hidden_size = hidden_size
+
+    def model(self, input_ids, attention_mask=None):
+        batch_size, seq_len = input_ids.shape
+        hidden = torch.ones((batch_size, seq_len, self.hidden_size), dtype=torch.float32)
+        return type("BackboneOut", (), {"last_hidden_state": hidden})()
+
+    def forward(self, input_ids, attention_mask=None):
+        # Returns pooled (B, 1) logits like Qwen2ForSequenceClassification.forward()
+        batch_size = input_ids.shape[0]
+        pooled = torch.ones((batch_size, 1), dtype=torch.float32)
+        return type("Out", (), {"logits": pooled})()
 
 
 class TestRewardUtils(unittest.TestCase):
@@ -150,6 +176,32 @@ class TestRewardUtils(unittest.TestCase):
         text = "Sure, here is the answer.\n\nHuman: Thanks, next question!"
         self.assertEqual(truncate_at_human_marker(text), "Sure, here is the answer.")
         self.assertEqual(truncate_at_human_marker("Clean answer."), "Clean answer.")
+
+    def test_pooled_hf_model_per_token_logits_and_bounds_guard(self) -> None:
+        model = MockPooledHFRewardModel(hidden_size=16)
+        batch = {
+            "input_ids": torch.tensor([[1, 2, 99, 0], [3, 4, 99, 0]], dtype=torch.long),
+            "attention_mask": torch.tensor([[1, 1, 1, 0], [1, 1, 1, 0]], dtype=torch.long),
+        }
+
+        # Passing pooled (B, 1) logits with L=4 must raise ValueError instead of silent OOB
+        pooled_logits = model(batch["input_ids"], batch["attention_mask"]).logits
+        self.assertEqual(tuple(pooled_logits.shape), (2, 1))
+        with self.assertRaises(ValueError):
+            extract_eos_rewards(
+                pooled_logits, batch["input_ids"], eos_token_id=99, attention_mask=batch["attention_mask"]
+            )
+
+        # compute_per_token_reward_logits returns (B, L, 1) via backbone + score
+        per_token = compute_per_token_reward_logits(
+            model, batch["input_ids"], attention_mask=batch["attention_mask"]
+        )
+        self.assertEqual(tuple(per_token.shape), (2, 4, 1))
+
+        # Mean reward before centering = 16 * 0.25 = 4.0; offset recorded on config
+        mean_before = compute_mean_reward_and_center(model, [batch], eos_token_id=99)
+        self.assertAlmostEqual(mean_before, 4.0, places=5)
+        self.assertAlmostEqual(model.config.reward_mean_offset, 4.0, places=5)
 
 
 if __name__ == "__main__":

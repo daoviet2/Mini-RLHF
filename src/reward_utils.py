@@ -28,8 +28,6 @@ def ensure_distinct_pad_token(
             tokenizer.pad_token_id = vocab[pad_token]
         else:
             tokenizer.add_special_tokens({"pad_token": pad_token})
-            if model is not None and hasattr(model, "resize_token_embeddings"):
-                model.resize_token_embeddings(len(tokenizer))
         pad_id = tokenizer.pad_token_id
 
     if pad_id is None or pad_id == eos_id:
@@ -37,8 +35,15 @@ def ensure_distinct_pad_token(
             f"Failed to assign distinct pad_token_id (pad_id={pad_id}, eos_id={eos_id})."
         )
 
-    if model is not None and getattr(model, "config", None) is not None:
-        model.config.pad_token_id = pad_id
+    if model is not None:
+        if hasattr(model, "get_input_embeddings") and hasattr(model, "resize_token_embeddings"):
+            emb = model.get_input_embeddings()
+            if emb is not None and emb.weight.shape[0] < len(tokenizer):
+                model.resize_token_embeddings(len(tokenizer))
+        elif hasattr(model, "resize_token_embeddings"):
+            model.resize_token_embeddings(len(tokenizer))
+        if getattr(model, "config", None) is not None:
+            model.config.pad_token_id = pad_id
 
     return int(pad_id)
 
@@ -108,6 +113,13 @@ def extract_eos_rewards(
     else:
         raise ValueError(f"Expected logits shape (B, L, 1) or (B, L), got {tuple(logits.shape)}.")
 
+    if seq_logits.shape[0] != input_ids.shape[0] or seq_logits.shape[1] != input_ids.shape[1]:
+        raise ValueError(
+            f"Per-token logits shape {tuple(seq_logits.shape)} does not match input_ids shape "
+            f"{tuple(input_ids.shape)}. For Hugging Face ForSequenceClassification models that "
+            "return pooled (B, 1) logits, use compute_per_token_reward_logits()."
+        )
+
     indices, has_eos = find_first_eos_indices(
         input_ids=input_ids,
         eos_token_id=eos_token_id,
@@ -144,8 +156,36 @@ def init_reward_head(model: Any, std_override: Optional[float] = None) -> float:
     return std
 
 
+def compute_per_token_reward_logits(
+    model: Any,
+    input_ids: Any,
+    attention_mask: Optional[Any] = None,
+) -> Any:
+    """Compute per-token reward logits (B, L, 1) from a sequence classification reward model.
+
+    Hugging Face `*ForSequenceClassification.forward()` pools hidden states and returns (B, 1)
+    logits. When a model exposes `base_model_prefix` (e.g. `model` on Qwen2ForSequenceClassification)
+    and `.score`, this runs the backbone directly and applies `.score` to all token hidden states.
+    """
+    prefix = getattr(model, "base_model_prefix", None)
+    backbone = getattr(model, prefix, None) if prefix else None
+    head = getattr(model, "score", None)
+
+    if backbone is not None and head is not None:
+        outputs = backbone(input_ids=input_ids, attention_mask=attention_mask)
+        hidden_states = outputs[0] if not hasattr(outputs, "last_hidden_state") else outputs.last_hidden_state
+        return head(hidden_states)
+
+    outputs = model(input_ids=input_ids, attention_mask=attention_mask)
+    return outputs.logits if hasattr(outputs, "logits") else outputs[0]
+
+
 def apply_zero_mean_centering(model: Any, mean_sft_reward: float) -> float:
-    """Shift reward head bias by -mean_sft_reward so SFT demonstrations center near 0."""
+    """Shift reward head bias by -mean_sft_reward so SFT demonstrations center near 0.
+
+    Also records `model.config.reward_mean_offset` so the offset is preserved even for
+    architectures whose `.score` head defaults to `bias=False` when reloaded.
+    """
     import torch
 
     if not hasattr(model, "score"):
@@ -162,6 +202,9 @@ def apply_zero_mean_centering(model: Any, mean_sft_reward: float) -> float:
                 )
             )
         head.bias.sub_(float(mean_sft_reward))
+        if getattr(model, "config", None) is not None:
+            prev_offset = float(getattr(model.config, "reward_mean_offset", 0.0) or 0.0)
+            model.config.reward_mean_offset = prev_offset + float(mean_sft_reward)
         return float(head.bias.detach().mean().item())
 
 
@@ -184,8 +227,11 @@ def compute_mean_reward_and_center(
             attention_mask = batch.get("attention_mask")
             if attention_mask is not None:
                 attention_mask = attention_mask.to(device)
-            outputs = model(input_ids=input_ids, attention_mask=attention_mask)
-            logits = outputs.logits if hasattr(outputs, "logits") else outputs[0]
+            logits = compute_per_token_reward_logits(
+                model=model,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+            )
             rewards, _ = extract_eos_rewards(
                 logits=logits,
                 input_ids=input_ids,
