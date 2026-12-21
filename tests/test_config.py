@@ -46,7 +46,7 @@ class TestConfigSchema(unittest.TestCase):
         self.assertEqual(d["max_prompt_length"] + d["max_response_length"], d["max_length"])
         self.assertTrue(d["preserve_subset_label"])
         self.assertEqual(d["sft_preferred_subset"], "helpful-base")
-        self.assertEqual(self.cfg["ppo"]["missing_eos_penalty"], -1.0)
+        self.assertEqual(self.cfg["ppo"]["missing_eos_penalty"], 1.0)
         self.assertIsNone(self.cfg["ppo"]["ref_model"])
         self.assertIsNone(self.cfg["dpo"]["ref_model"])
 
