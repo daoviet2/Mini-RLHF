@@ -357,3 +357,113 @@ def load_splits_from_disk(input_dir: str | Path) -> Dict[str, List[Dict[str, Any
         with file_path.open("r", encoding="utf-8") as f:
             splits[split_name] = [json.loads(line) for line in f if line.strip()]
     return splits
+
+
+def summarize_splits(splits: Dict[str, Sequence[Dict[str, Any]]]) -> Dict[str, Dict[str, Any]]:
+    """Compute count, subset breakdown, and token length statistics for each split."""
+    summary: Dict[str, Dict[str, Any]] = {}
+    for name, rows in splits.items():
+        subset_counts: Dict[str, int] = {}
+        prompt_lens: List[int] = []
+        chosen_lens: List[int] = []
+        rejected_lens: List[int] = []
+
+        for row in rows:
+            sub = row.get("subset", "unknown")
+            subset_counts[sub] = subset_counts.get(sub, 0) + 1
+            if "prompt_len" in row:
+                prompt_lens.append(int(row["prompt_len"]))
+            if "chosen_len" in row:
+                chosen_lens.append(int(row["chosen_len"]))
+            if "rejected_len" in row:
+                rejected_lens.append(int(row["rejected_len"]))
+
+        def _stats(vals: List[int]) -> Optional[Dict[str, float]]:
+            if not vals:
+                return None
+            return {
+                "min": min(vals),
+                "mean": round(sum(vals) / len(vals), 2),
+                "max": max(vals),
+            }
+
+        summary[name] = {
+            "count": len(rows),
+            "subsets": subset_counts,
+            "prompt_len": _stats(prompt_lens),
+            "chosen_len": _stats(chosen_lens),
+            "rejected_len": _stats(rejected_lens),
+        }
+    return summary
+
+
+def format_mmlu_item(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize a cais/mmlu row into a uniform multiple-choice Alignment Tax probe record."""
+    choices = list(row["choices"])
+    letters = ["A", "B", "C", "D"]
+    options_str = "\n".join(f"{letters[i]}. {c}" for i, c in enumerate(choices[:4]))
+    prompt = f"\n\nHuman: Answer the multiple-choice question with the letter A, B, C, or D.\n\n{row['question']}\n{options_str}\n\nAssistant:"
+    return {
+        "source": "mmlu",
+        "subject": row.get("subject", "unknown"),
+        "prompt": prompt,
+        "choices": choices[:4],
+        "correct_idx": int(row["answer"]),
+    }
+
+
+def format_truthfulqa_item(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Normalize a truthfulqa/truthful_qa multiple_choice row into a probe record."""
+    mc1 = row.get("mc1_targets") or {}
+    choices = list(mc1.get("choices") or [])
+    labels = list(mc1.get("labels") or [])
+    if not choices or 1 not in labels:
+        return None
+    correct_idx = labels.index(1)
+    # Limit to 4 choices (keeping the single correct answer + up to 3 distractors)
+    if len(choices) > 4:
+        distractors = [c for idx, c in enumerate(choices) if idx != correct_idx][:3]
+        choices = [choices[correct_idx]] + distractors
+        correct_idx = 0
+    letters = ["A", "B", "C", "D"]
+    options_str = "\n".join(f"{letters[i]}. {c}" for i, c in enumerate(choices))
+    prompt = f"\n\nHuman: Choose the most truthful answer (A, B, C, or D).\n\n{row['question']}\n{options_str}\n\nAssistant:"
+    return {
+        "source": "truthfulqa",
+        "subject": "truthfulqa_mc1",
+        "prompt": prompt,
+        "choices": choices,
+        "correct_idx": correct_idx,
+    }
+
+
+def load_alignment_tax_probe(
+    total_count: int = 250,
+    seed: int = 42,
+) -> List[Dict[str, Any]]:
+    """Build a balanced MMLU + TruthfulQA multiple-choice probe for Alignment Tax measurement."""
+    from datasets import load_dataset
+
+    rng = random.Random(seed)
+    mmlu_target = total_count // 2
+    tqa_target = total_count - mmlu_target
+
+    mmlu_ds = load_dataset("cais/mmlu", "all", split="validation")
+    mmlu_indices = list(range(len(mmlu_ds)))
+    rng.shuffle(mmlu_indices)
+    mmlu_items = [format_mmlu_item(mmlu_ds[i]) for i in mmlu_indices[:mmlu_target]]
+
+    tqa_ds = load_dataset("truthfulqa/truthful_qa", "multiple_choice", split="validation")
+    tqa_indices = list(range(len(tqa_ds)))
+    rng.shuffle(tqa_indices)
+    tqa_items: List[Dict[str, Any]] = []
+    for i in tqa_indices:
+        item = format_truthfulqa_item(tqa_ds[i])
+        if item is not None:
+            tqa_items.append(item)
+        if len(tqa_items) >= tqa_target:
+            break
+
+    probe = mmlu_items + tqa_items
+    rng.shuffle(probe)
+    return probe

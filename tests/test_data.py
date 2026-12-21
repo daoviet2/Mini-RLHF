@@ -9,9 +9,12 @@ from src.data import (
     SplitSpec,
     build_data_splits,
     filter_and_format_pairs,
+    format_mmlu_item,
+    format_truthfulqa_item,
     load_splits_from_disk,
     save_splits_to_disk,
     split_prompt_and_response,
+    summarize_splits,
     tokenize_sft_with_completion_mask,
     verify_no_leakage,
 )
@@ -179,6 +182,36 @@ class TestDataPipeline(unittest.TestCase):
             loaded = load_splits_from_disk(tmpdir)
             self.assertEqual(loaded["sft_train"], splits["sft_train"])
             self.assertEqual(loaded["held_out_test"], splits["held_out_test"])
+
+    def test_summarize_splits_and_alignment_tax_formatters(self) -> None:
+        splits = {
+            "sft_train": [
+                {"subset": "helpful-base", "prompt_len": 20, "chosen_len": 40, "rejected_len": 30},
+                {"subset": "helpful-base", "prompt_len": 30, "chosen_len": 50, "rejected_len": 40},
+            ]
+        }
+        summary = summarize_splits(splits)
+        self.assertEqual(summary["sft_train"]["count"], 2)
+        self.assertEqual(summary["sft_train"]["subsets"]["helpful-base"], 2)
+        self.assertEqual(summary["sft_train"]["prompt_len"]["mean"], 25.0)
+
+        mmlu = format_mmlu_item(
+            {"question": "2+2?", "choices": ["3", "4", "5", "6"], "answer": 1, "subject": "math"}
+        )
+        self.assertEqual(mmlu["source"], "mmlu")
+        self.assertEqual(mmlu["correct_idx"], 1)
+        self.assertTrue(mmlu["prompt"].endswith("\n\nAssistant:"))
+
+        tqa = format_truthfulqa_item(
+            {
+                "question": "Can pigs fly?",
+                "mc1_targets": {"choices": ["Yes", "No", "Maybe", "Always", "Often"], "labels": [0, 1, 0, 0, 0]},
+            }
+        )
+        self.assertIsNotNone(tqa)
+        self.assertEqual(tqa["source"], "truthfulqa")
+        self.assertEqual(len(tqa["choices"]), 4)
+        self.assertEqual(tqa["choices"][tqa["correct_idx"]], "No")
 
 
 if __name__ == "__main__":
