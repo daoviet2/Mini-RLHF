@@ -9,11 +9,15 @@ from torch import nn
 from src.reward_utils import (
     apply_zero_mean_centering,
     compute_mean_reward_and_center,
+    compute_pairwise_reward_loss,
     compute_per_token_reward_logits,
+    compute_rm_accuracy,
     ensure_distinct_pad_token,
     extract_eos_rewards,
     find_first_eos_indices,
     init_reward_head,
+    prepare_reward_model_with_peft,
+    tokenize_preference_pairs,
     truncate_at_human_marker,
 )
 
@@ -202,6 +206,112 @@ class TestRewardUtils(unittest.TestCase):
         mean_before = compute_mean_reward_and_center(model, [batch], eos_token_id=99)
         self.assertAlmostEqual(mean_before, 4.0, places=5)
         self.assertAlmostEqual(model.config.reward_mean_offset, 4.0, places=5)
+
+    def test_prepare_reward_model_inits_head_before_peft(self) -> None:
+        tok = MockQwenTokenizer()
+        model = MockRewardModel(hidden_size=128)
+        # Set sentinel weights so we detect if PEFT cloned pre-init weights
+        with torch.no_grad():
+            model.score.weight.fill_(99.0)
+            model.score.bias.fill_(99.0)
+
+        def mock_peft_fn(base_model, lora_cfg):
+            # Simulate PEFT modules_to_save=['score'] copying current score weights
+            saved_copy = nn.Linear(base_model.score.in_features, 1, bias=True)
+            with torch.no_grad():
+                saved_copy.weight.copy_(base_model.score.weight)
+                saved_copy.bias.copy_(base_model.score.bias)
+            return type(
+                "MockPeftModel",
+                (),
+                {
+                    "base_model": base_model,
+                    "config": base_model.config,
+                    "modules_to_save": {"score": saved_copy},
+                },
+            )()
+
+        wrapped, std = prepare_reward_model_with_peft(
+            model=model,
+            tokenizer=tok,
+            lora_config={"r": 16, "modules_to_save": ["score"]},
+            is_quantized=False,
+            use_gradient_checkpointing=False,
+            peft_fn=mock_peft_fn,
+        )
+        expected_std = 1.0 / math.sqrt(128 + 1)
+        self.assertAlmostEqual(std, expected_std, places=6)
+        self.assertNotEqual(wrapped.config.pad_token_id, tok.eos_token_id)
+        copied_score = wrapped.modules_to_save["score"]
+        self.assertTrue(torch.allclose(copied_score.bias, torch.zeros_like(copied_score.bias)))
+        self.assertLess(float(copied_score.weight.abs().max().item()), 1.0)
+
+    def test_tokenize_preference_pairs_eos_and_subset(self) -> None:
+        class SimpleTok(MockQwenTokenizer):
+            def encode(self, text, add_special_tokens=False):
+                return [i + 1 for i, _ in enumerate(text.split())]
+
+        tok = SimpleTok()
+        records = [
+            {
+                "chosen": "Human: hi\n\nAssistant: hello world",
+                "rejected": "Human: hi\n\nAssistant: bad",
+                "subset": "helpful-base",
+            },
+            {
+                "chosen": "Human: harm\n\nAssistant: cannot do",
+                "rejected": "Human: harm\n\nAssistant: sure",
+                "subset": "harmless-base",
+            },
+        ]
+        out = tokenize_preference_pairs(records, tok, max_length=16, append_eos=True)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[0]["subset"], "helpful-base")
+        self.assertEqual(out[1]["subset"], "harmless-base")
+        for item in out:
+            self.assertEqual(item["input_ids_chosen"][-1], tok.eos_token_id)
+            self.assertEqual(item["input_ids_rejected"][-1], tok.eos_token_id)
+            self.assertEqual(item["chosen_length"], len(item["input_ids_chosen"]))
+            self.assertEqual(item["rejected_length"], len(item["input_ids_rejected"]))
+
+    def test_compute_pairwise_reward_loss_label_smoothing(self) -> None:
+        r_c = torch.tensor([[2.0], [1.0]], dtype=torch.float32)
+        r_r = torch.tensor([[0.5], [1.5]], dtype=torch.float32)
+
+        loss_0 = compute_pairwise_reward_loss(r_c, r_r, label_smoothing=0.0)
+        expected_0 = -torch.nn.functional.logsigmoid(r_c - r_r).mean()
+        self.assertAlmostEqual(float(loss_0.item()), float(expected_0.item()), places=6)
+
+        eps = 0.1
+        loss_smooth = compute_pairwise_reward_loss(r_c, r_r, label_smoothing=eps)
+        expected_smooth = (
+            -(1.0 - eps) * torch.nn.functional.logsigmoid(r_c - r_r)
+            - eps * torch.nn.functional.logsigmoid(r_r - r_c)
+        ).mean()
+        self.assertAlmostEqual(float(loss_smooth.item()), float(expected_smooth.item()), places=6)
+
+        with self.assertRaises(ValueError):
+            compute_pairwise_reward_loss(r_c, r_r, label_smoothing=0.5)
+
+    def test_compute_rm_accuracy_subsets_and_length_corr(self) -> None:
+        rewards_chosen = [2.0, 3.0, 0.5, 4.0]
+        rewards_rejected = [1.0, 1.0, 1.5, 2.0]
+        subsets = ["helpful-base", "helpful-base", "harmless-base", "harmless-base"]
+        lengths_chosen = [20, 30, 10, 40]
+        lengths_rejected = [10, 15, 25, 10]
+
+        metrics = compute_rm_accuracy(
+            rewards_chosen=rewards_chosen,
+            rewards_rejected=rewards_rejected,
+            subsets=subsets,
+            lengths_chosen=lengths_chosen,
+            lengths_rejected=lengths_rejected,
+        )
+        self.assertAlmostEqual(metrics["overall_accuracy"], 0.75, places=6)
+        self.assertAlmostEqual(metrics["by_subset"]["helpful-base"]["accuracy"], 1.0, places=6)
+        self.assertAlmostEqual(metrics["by_subset"]["harmless-base"]["accuracy"], 0.5, places=6)
+        self.assertGreater(metrics["length_correlation"]["pearson_r"], 0.5)
+        self.assertAlmostEqual(metrics["length_correlation"]["chosen_longer_rate"], 0.75, places=6)
 
 
 if __name__ == "__main__":

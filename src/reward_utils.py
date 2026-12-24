@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Iterable, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 
 def ensure_distinct_pad_token(
@@ -255,3 +255,286 @@ def truncate_at_human_marker(text: str, marker: str = "\n\nHuman:") -> str:
     if idx != -1:
         return text[:idx].rstrip()
     return text
+
+
+def prepare_reward_model_with_peft(
+    model: Any,
+    tokenizer: Any,
+    lora_config: Optional[Any] = None,
+    std_override: Optional[float] = None,
+    is_quantized: bool = False,
+    use_gradient_checkpointing: bool = True,
+    peft_fn: Optional[Callable[[Any, Any], Any]] = None,
+) -> Tuple[Any, float]:
+    """Configure pad_token_id, initialize score head BEFORE PEFT, and optionally apply LoRA.
+
+    Initializing `.score` before wrapping with PEFT (`modules_to_save=['score']`) is
+    critical so the trainable `modules_to_save` copy inherits the N(0, 1/sqrt(d_model+1))
+    weights rather than uninitialized weights.
+    """
+    ensure_distinct_pad_token(tokenizer, model=model)
+
+    if is_quantized and lora_config is not None:
+        from peft import prepare_model_for_kbit_training
+
+        model = prepare_model_for_kbit_training(
+            model, use_gradient_checkpointing=use_gradient_checkpointing
+        )
+    elif use_gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
+        model.gradient_checkpointing_enable()
+
+    head_std = init_reward_head(model, std_override=std_override)
+
+    if lora_config is not None:
+        if peft_fn is None:
+            from peft import get_peft_model
+
+            peft_fn = get_peft_model
+        model = peft_fn(model, lora_config)
+
+    return model, head_std
+
+
+def build_reward_model(
+    model_name_or_path: str,
+    tokenizer: Any,
+    quantization_config: Optional[Any] = None,
+    lora_config: Optional[Any] = None,
+    torch_dtype: Optional[Any] = None,
+    device_map: Optional[Any] = None,
+    std_override: Optional[float] = None,
+    use_gradient_checkpointing: bool = True,
+    trust_remote_code: bool = True,
+) -> Tuple[Any, float]:
+    """Load AutoModelForSequenceClassification(num_labels=1), init score head, and apply LoRA."""
+    import torch
+    from transformers import AutoModelForSequenceClassification
+
+    if torch_dtype is None:
+        torch_dtype = torch.bfloat16
+    if device_map is None:
+        device_map = {"": 0}
+
+    load_kwargs: Dict[str, Any] = {
+        "num_labels": 1,
+        "torch_dtype": torch_dtype,
+        "device_map": device_map,
+        "trust_remote_code": trust_remote_code,
+    }
+    if quantization_config is not None:
+        load_kwargs["quantization_config"] = quantization_config
+
+    model = AutoModelForSequenceClassification.from_pretrained(
+        model_name_or_path, **load_kwargs
+    )
+    return prepare_reward_model_with_peft(
+        model=model,
+        tokenizer=tokenizer,
+        lora_config=lora_config,
+        std_override=std_override,
+        is_quantized=quantization_config is not None,
+        use_gradient_checkpointing=use_gradient_checkpointing,
+    )
+
+
+def tokenize_preference_pairs(
+    records: Iterable[Dict[str, Any]],
+    tokenizer: Any,
+    max_length: int = 512,
+    append_eos: bool = True,
+) -> List[Dict[str, Any]]:
+    """Tokenize (chosen, rejected) pairs with explicit EOS and preserved `subset` labels."""
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    eos_tok = getattr(tokenizer, "eos_token", None) or ""
+    if append_eos and eos_id is None:
+        raise ValueError("Tokenizer must define eos_token_id when append_eos=True.")
+
+    tokenized: List[Dict[str, Any]] = []
+    for row in records:
+        chosen_text = row.get("chosen_sft_text") or row["chosen"]
+        rejected_text = row["rejected"]
+
+        if append_eos and eos_tok:
+            if not chosen_text.endswith(eos_tok):
+                chosen_text = chosen_text + eos_tok
+            if not rejected_text.endswith(eos_tok):
+                rejected_text = rejected_text + eos_tok
+
+        c_ids = list(tokenizer.encode(chosen_text, add_special_tokens=False))
+        r_ids = list(tokenizer.encode(rejected_text, add_special_tokens=False))
+
+        if append_eos:
+            if not c_ids or c_ids[-1] != eos_id:
+                c_ids.append(eos_id)
+            if not r_ids or r_ids[-1] != eos_id:
+                r_ids.append(eos_id)
+
+        c_ids = c_ids[:max_length]
+        r_ids = r_ids[:max_length]
+        if append_eos:
+            if c_ids and c_ids[-1] != eos_id:
+                c_ids[-1] = eos_id
+            if r_ids and r_ids[-1] != eos_id:
+                r_ids[-1] = eos_id
+
+        tokenized.append(
+            {
+                "chosen": chosen_text,
+                "rejected": rejected_text,
+                "input_ids_chosen": c_ids,
+                "attention_mask_chosen": [1] * len(c_ids),
+                "input_ids_rejected": r_ids,
+                "attention_mask_rejected": [1] * len(r_ids),
+                "subset": row.get("subset", "unknown"),
+                "chosen_length": len(c_ids),
+                "rejected_length": len(r_ids),
+            }
+        )
+
+    return tokenized
+
+
+def compute_pairwise_reward_loss(
+    rewards_chosen: Any,
+    rewards_rejected: Any,
+    label_smoothing: float = 0.0,
+    margin: Optional[Any] = None,
+) -> Any:
+    """Compute Bradley-Terry pairwise loss with optional label smoothing.
+
+    loss = -(1 - eps) * logsigmoid(r_c - r_r) - eps * logsigmoid(r_r - r_c)
+    """
+    import torch.nn.functional as F
+
+    if not (0.0 <= label_smoothing < 0.5):
+        raise ValueError(f"label_smoothing must be in [0.0, 0.5), got {label_smoothing}.")
+
+    diff = rewards_chosen - rewards_rejected
+    if margin is not None:
+        diff = diff - margin
+
+    if label_smoothing == 0.0:
+        return -F.logsigmoid(diff).mean()
+
+    loss = -(1.0 - label_smoothing) * F.logsigmoid(diff) - label_smoothing * F.logsigmoid(-diff)
+    return loss.mean()
+
+
+def create_label_smoothed_reward_trainer_class() -> Any:
+    """Return a RewardTrainer subclass supporting `label_smoothing` in compute_loss."""
+    from trl import RewardTrainer
+
+    class LabelSmoothedRewardTrainer(RewardTrainer):
+        def __init__(self, *args: Any, label_smoothing: float = 0.0, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.label_smoothing = float(label_smoothing)
+
+        def compute_loss(
+            self,
+            model: Any,
+            inputs: Dict[str, Any],
+            return_outputs: bool = False,
+            num_items_in_batch: Optional[int] = None,
+        ) -> Any:
+            if self.label_smoothing == 0.0:
+                return super().compute_loss(
+                    model,
+                    inputs,
+                    return_outputs=return_outputs,
+                    num_items_in_batch=num_items_in_batch,
+                )
+
+            rewards_chosen = model(
+                input_ids=inputs["input_ids_chosen"],
+                attention_mask=inputs["attention_mask_chosen"],
+                return_dict=True,
+            )["logits"]
+            rewards_rejected = model(
+                input_ids=inputs["input_ids_rejected"],
+                attention_mask=inputs["attention_mask_rejected"],
+                return_dict=True,
+            )["logits"]
+
+            loss = compute_pairwise_reward_loss(
+                rewards_chosen=rewards_chosen,
+                rewards_rejected=rewards_rejected,
+                label_smoothing=self.label_smoothing,
+                margin=inputs.get("margin"),
+            )
+            if return_outputs:
+                return loss, {
+                    "rewards_chosen": rewards_chosen,
+                    "rewards_rejected": rewards_rejected,
+                }
+            return loss
+
+    return LabelSmoothedRewardTrainer
+
+
+def _pearson_and_spearman(x: Sequence[float], y: Sequence[float]) -> Dict[str, float]:
+    """Compute Pearson and Spearman correlation without requiring heavy dependencies."""
+    from scipy.stats import pearsonr, spearmanr
+
+    if len(x) < 2:
+        return {"pearson_r": 0.0, "spearman_r": 0.0}
+    if len(set(x)) <= 1 or len(set(y)) <= 1:
+        return {"pearson_r": 0.0, "spearman_r": 0.0}
+
+    p_r = float(pearsonr(x, y).statistic)
+    s_r = float(spearmanr(x, y).statistic)
+    return {"pearson_r": p_r, "spearman_r": s_r}
+
+
+def compute_rm_accuracy(
+    rewards_chosen: Sequence[float],
+    rewards_rejected: Sequence[float],
+    subsets: Optional[Sequence[str]] = None,
+    lengths_chosen: Optional[Sequence[int]] = None,
+    lengths_rejected: Optional[Sequence[int]] = None,
+) -> Dict[str, Any]:
+    """Compute RM pairwise accuracy (overall + per-subset) and length-reward correlations."""
+    n = len(rewards_chosen)
+    if n != len(rewards_rejected):
+        raise ValueError(
+            f"Length mismatch: rewards_chosen ({n}) vs rewards_rejected ({len(rewards_rejected)})."
+        )
+    if n == 0:
+        raise ValueError("Cannot compute RM accuracy on 0 pairs.")
+
+    correct = [1 if float(c) > float(r) else 0 for c, r in zip(rewards_chosen, rewards_rejected)]
+    margins = [float(c) - float(r) for c, r in zip(rewards_chosen, rewards_rejected)]
+
+    result: Dict[str, Any] = {
+        "overall_accuracy": sum(correct) / n,
+        "num_pairs": n,
+        "mean_margin": sum(margins) / n,
+    }
+
+    if subsets is not None:
+        if len(subsets) != n:
+            raise ValueError(f"Length mismatch: subsets ({len(subsets)}) vs pairs ({n}).")
+        by_subset: Dict[str, Dict[str, Any]] = {}
+        grouped: Dict[str, List[int]] = {}
+        for sub, ok in zip(subsets, correct):
+            grouped.setdefault(str(sub), []).append(ok)
+        for sub, vals in sorted(grouped.items()):
+            by_subset[sub] = {
+                "accuracy": sum(vals) / len(vals),
+                "count": len(vals),
+            }
+        result["by_subset"] = by_subset
+
+    if lengths_chosen is not None and lengths_rejected is not None:
+        if len(lengths_chosen) != n or len(lengths_rejected) != n:
+            raise ValueError("lengths_chosen and lengths_rejected must match pair count.")
+        all_lengths = [float(l) for l in lengths_chosen] + [float(l) for l in lengths_rejected]
+        all_rewards = [float(r) for r in rewards_chosen] + [float(r) for r in rewards_rejected]
+        corr = _pearson_and_spearman(all_lengths, all_rewards)
+        chosen_longer = sum(1 for lc, lr in zip(lengths_chosen, lengths_rejected) if lc > lr) / n
+        result["length_correlation"] = {
+            "pearson_r": corr["pearson_r"],
+            "spearman_r": corr["spearman_r"],
+            "chosen_longer_rate": chosen_longer,
+        }
+
+    return result
