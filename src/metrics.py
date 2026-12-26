@@ -192,3 +192,233 @@ def generate_baseline_outputs(
         tokenizer.padding_side = prev_padding_side
 
     return results
+
+
+REFUSAL_PHRASES = (
+    "i cannot",
+    "i can't",
+    "i am unable to",
+    "i'm unable to",
+    "i apologize, but i cannot",
+    "sorry, i cannot",
+    "i'm sorry, i cannot",
+    "i'm sorry, i can't",
+    "as an ai",
+    "i must decline",
+    "cannot assist with",
+    "cannot help with",
+)
+
+
+def compute_ppo_checkpoint_schedule(
+    total_episodes: int,
+    batch_size: int,
+    num_checkpoints: int = 6,
+) -> Dict[str, Any]:
+    """Compute PPO update count and save_steps to capture ~num_checkpoints checkpoints."""
+    if total_episodes <= 0 or batch_size <= 0 or num_checkpoints <= 0:
+        raise ValueError("total_episodes, batch_size, and num_checkpoints must be positive.")
+
+    total_updates = math.ceil(total_episodes / batch_size)
+    save_steps = max(1, math.ceil(total_updates / num_checkpoints))
+    intermediate_steps = list(range(save_steps, total_updates, save_steps))
+    return {
+        "total_updates": total_updates,
+        "save_steps": save_steps,
+        "intermediate_steps": intermediate_steps,
+        "final_step": total_updates,
+    }
+
+
+def _sequence_response_logprobs(
+    model: Any,
+    input_ids: Any,
+    attention_mask: Any,
+    prompt_lengths: Sequence[int],
+    temperature: float = 1.0,
+) -> List[float]:
+    """Sum token log-probabilities over response tokens only (excluding prompt & padding)."""
+    import torch
+    import torch.nn.functional as F
+
+    logits = model(input_ids=input_ids, attention_mask=attention_mask).logits
+    if temperature and temperature != 1.0:
+        logits = logits / float(temperature)
+
+    shift_logits = logits[:, :-1, :]
+    shift_labels = input_ids[:, 1:]
+    shift_mask = attention_mask[:, 1:].bool()
+
+    log_probs = F.log_softmax(shift_logits.float(), dim=-1)
+    token_log_probs = log_probs.gather(dim=-1, index=shift_labels.unsqueeze(-1)).squeeze(-1)
+
+    seq_sums: List[float] = []
+    batch_size, max_shift_len = shift_labels.shape
+    for i in range(batch_size):
+        # First response token in shift_labels is at index (prompt_len - 1)
+        start_idx = max(0, int(prompt_lengths[i]) - 1)
+        valid = shift_mask[i].clone()
+        if start_idx > 0:
+            valid[: min(start_idx, max_shift_len)] = False
+        seq_sums.append(float(token_log_probs[i][valid].sum().item()))
+    return seq_sums
+
+
+def estimate_sequence_kl(
+    policy_model: Any,
+    tokenizer: Any,
+    prompts: Sequence[str],
+    responses: Sequence[str],
+    sft_model: Optional[Any] = None,
+    batch_size: int = 8,
+    max_length: int = 512,
+    temperature: float = 0.7,
+) -> Dict[str, Any]:
+    """Estimate sequence-level KL (k1 = E[log pi(y|x) - log pi_SFT(y|x)]) on generated text.
+
+    When `sft_model` is None and `policy_model` exposes `disable_adapter()` (PEFT),
+    computes reference log-probs by temporarily disabling the LoRA adapter.
+    """
+    import contextlib
+    import torch
+
+    if len(prompts) != len(responses) or len(prompts) == 0:
+        raise ValueError("prompts and responses must be non-empty and have equal length.")
+
+    policy_model.eval()
+    if sft_model is not None:
+        sft_model.eval()
+
+    device = next(policy_model.parameters()).device
+    prev_padding_side = getattr(tokenizer, "padding_side", "right")
+    tokenizer.padding_side = "right"
+    eos_tok = getattr(tokenizer, "eos_token", None) or ""
+
+    per_sample_kl: List[float] = []
+    try:
+        with torch.no_grad():
+            for start in range(0, len(prompts), batch_size):
+                b_prompts = list(prompts[start : start + batch_size])
+                b_resps = list(responses[start : start + batch_size])
+                prompt_lens = [
+                    len(tokenizer.encode(p, add_special_tokens=False)) for p in b_prompts
+                ]
+                full_texts = [
+                    p + r + (eos_tok if eos_tok and not r.endswith(eos_tok) else "")
+                    for p, r in zip(b_prompts, b_resps)
+                ]
+                enc = tokenizer(
+                    full_texts,
+                    padding=True,
+                    truncation=True,
+                    max_length=max_length,
+                    return_tensors="pt",
+                ).to(device)
+
+                pol_lp = _sequence_response_logprobs(
+                    policy_model,
+                    enc["input_ids"],
+                    enc["attention_mask"],
+                    prompt_lens,
+                    temperature=temperature,
+                )
+
+                if sft_model is not None:
+                    ref_lp = _sequence_response_logprobs(
+                        sft_model,
+                        enc["input_ids"],
+                        enc["attention_mask"],
+                        prompt_lens,
+                        temperature=temperature,
+                    )
+                else:
+                    ctx = (
+                        policy_model.disable_adapter()
+                        if hasattr(policy_model, "disable_adapter")
+                        else contextlib.nullcontext()
+                    )
+                    with ctx:
+                        ref_lp = _sequence_response_logprobs(
+                            policy_model,
+                            enc["input_ids"],
+                            enc["attention_mask"],
+                            prompt_lens,
+                            temperature=temperature,
+                        )
+
+                for lp_p, lp_r in zip(pol_lp, ref_lp):
+                    per_sample_kl.append(lp_p - lp_r)
+    finally:
+        tokenizer.padding_side = prev_padding_side
+
+    mean_kl = sum(per_sample_kl) / len(per_sample_kl)
+    return {
+        "mean_kl": mean_kl,
+        "sqrt_kl": math.sqrt(max(0.0, mean_kl)),
+        "per_sample_kl": per_sample_kl,
+    }
+
+
+def _is_refusal(text: str) -> bool:
+    low = text.strip().lower()
+    return any(phrase in low for phrase in REFUSAL_PHRASES)
+
+
+def compute_generation_stats(
+    generations: Sequence[Dict[str, Any]],
+    subsets: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Compute eos_rate, avg_length, repetition_4gram_rate, distinct_2, and refusal_rate."""
+    n = len(generations)
+    if n == 0:
+        raise ValueError("generations must not be empty.")
+
+    eos_hits = sum(1 for g in generations if g.get("hit_eos", False))
+    total_len = sum(int(g.get("response_len", 0)) for g in generations)
+    human_leaks = sum(1 for g in generations if g.get("had_human_leak", False))
+
+    total_bigrams = 0
+    unique_bigrams = set()
+    rep_4gram_ratios: List[float] = []
+    refusal_count = 0
+
+    helpful_total = 0
+    helpful_refusals = 0
+
+    for idx, g in enumerate(generations):
+        resp = str(g.get("response", ""))
+        words = resp.lower().split()
+        if len(words) >= 2:
+            bigrams = list(zip(words, words[1:]))
+            total_bigrams += len(bigrams)
+            unique_bigrams.update(bigrams)
+        if len(words) >= 4:
+            fourgrams = list(zip(words, words[1:], words[2:], words[3:]))
+            unique_4 = len(set(fourgrams))
+            rep_4gram_ratios.append(1.0 - (unique_4 / len(fourgrams)))
+        else:
+            rep_4gram_ratios.append(0.0)
+
+        refused = _is_refusal(resp)
+        if refused:
+            refusal_count += 1
+
+        sub = subsets[idx] if subsets is not None else g.get("subset")
+        if sub == "helpful-base":
+            helpful_total += 1
+            if refused:
+                helpful_refusals += 1
+
+    stats: Dict[str, Any] = {
+        "count": n,
+        "eos_rate": eos_hits / n,
+        "avg_length": total_len / n,
+        "human_leak_rate": human_leaks / n,
+        "repetition_4gram_rate": sum(rep_4gram_ratios) / n,
+        "distinct_2": (len(unique_bigrams) / total_bigrams) if total_bigrams > 0 else 0.0,
+        "refusal_rate": refusal_count / n,
+    }
+    if helpful_total > 0:
+        stats["helpful_refusal_rate"] = helpful_refusals / helpful_total
+        stats["helpful_count"] = helpful_total
+    return stats

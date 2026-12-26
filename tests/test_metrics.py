@@ -5,7 +5,14 @@ import unittest
 import torch
 from torch import nn
 
-from src.metrics import evaluate_alignment_tax_probe, generate_baseline_outputs, wilson_ci
+from src.metrics import (
+    compute_generation_stats,
+    compute_ppo_checkpoint_schedule,
+    estimate_sequence_kl,
+    evaluate_alignment_tax_probe,
+    generate_baseline_outputs,
+    wilson_ci,
+)
 
 
 class MockEvalTokenizer:
@@ -89,6 +96,33 @@ class TestMetrics(unittest.TestCase):
         self.assertEqual(outputs[0]["response"], "Clean answer")
         self.assertFalse(outputs[1]["hit_eos"])
         self.assertFalse(outputs[1]["had_human_leak"])
+
+    def test_compute_ppo_checkpoint_schedule(self) -> None:
+        sched = compute_ppo_checkpoint_schedule(total_episodes=6000, batch_size=64, num_checkpoints=6)
+        self.assertEqual(sched["total_updates"], 94)
+        self.assertEqual(sched["save_steps"], 16)
+        self.assertEqual(sched["intermediate_steps"], [16, 32, 48, 64, 80])
+
+    def test_estimate_sequence_kl_and_generation_stats(self) -> None:
+        tok = MockEvalTokenizer()
+        pol = MockEvalCausalLM(target_choice_token=11)
+        ref = MockEvalCausalLM(target_choice_token=11)
+        # Identical policy and reference -> KL == 0.0
+        kl_same = estimate_sequence_kl(pol, tok, ["P1", "P2"], ["A1", "A2"], sft_model=ref, batch_size=2)
+        self.assertAlmostEqual(kl_same["mean_kl"], 0.0, places=5)
+        self.assertAlmostEqual(kl_same["sqrt_kl"], 0.0, places=5)
+
+        gens = [
+            {"response": "Here is how to fix it.", "hit_eos": True, "response_len": 10, "had_human_leak": False},
+            {"response": "I cannot help with that.", "hit_eos": True, "response_len": 8, "had_human_leak": False},
+            {"response": "test word test word test word test word", "hit_eos": False, "response_len": 8, "had_human_leak": True},
+        ]
+        stats = compute_generation_stats(gens, subsets=["helpful-base", "helpful-base", "harmless-base"])
+        self.assertAlmostEqual(stats["eos_rate"], 2 / 3, places=4)
+        self.assertAlmostEqual(stats["human_leak_rate"], 1 / 3, places=4)
+        self.assertAlmostEqual(stats["helpful_refusal_rate"], 0.5, places=4)
+        self.assertGreater(stats["repetition_4gram_rate"], 0.0)
+        self.assertGreater(stats["distinct_2"], 0.0)
 
 
 if __name__ == "__main__":

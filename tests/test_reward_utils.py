@@ -17,6 +17,7 @@ from src.reward_utils import (
     find_first_eos_indices,
     init_reward_head,
     prepare_reward_model_with_peft,
+    prepare_value_model_with_peft,
     tokenize_preference_pairs,
     truncate_at_human_marker,
 )
@@ -312,6 +313,33 @@ class TestRewardUtils(unittest.TestCase):
         self.assertAlmostEqual(metrics["by_subset"]["harmless-base"]["accuracy"], 0.5, places=6)
         self.assertGreater(metrics["length_correlation"]["pearson_r"], 0.5)
         self.assertAlmostEqual(metrics["length_correlation"]["chosen_longer_rate"], 0.75, places=6)
+
+    def test_prepare_value_model_with_peft(self) -> None:
+        tok = MockQwenTokenizer()
+        model = MockRewardModel(hidden_size=16)
+        model.config.use_cache = True
+        calls = {}
+
+        def mock_enable_grads():
+            calls["input_grads"] = True
+
+        model.enable_input_require_grads = mock_enable_grads
+
+        def mock_peft_fn(base_model, lora_cfg, **kwargs):
+            calls["autocast_adapter_dtype"] = kwargs.get("autocast_adapter_dtype")
+            return base_model
+
+        out = prepare_value_model_with_peft(
+            model=model,
+            tokenizer=tok,
+            lora_config={"r": 16},
+            use_gradient_checkpointing=False,
+            peft_fn=mock_peft_fn,
+        )
+        self.assertFalse(out.config.use_cache)
+        self.assertNotEqual(out.config.pad_token_id, tok.eos_token_id)
+        self.assertTrue(calls.get("input_grads"))
+        self.assertIs(calls.get("autocast_adapter_dtype"), False)
 
 
 if __name__ == "__main__":

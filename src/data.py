@@ -467,3 +467,52 @@ def load_alignment_tax_probe(
     probe = mmlu_items + tqa_items
     rng.shuffle(probe)
     return probe
+
+
+def build_ppo_prompt_dataset(
+    records: Iterable[Dict[str, Any]],
+    tokenizer: Any,
+    max_prompt_length: int = 256,
+) -> List[Dict[str, Any]]:
+    """Tokenize prompts (up to `\\n\\nAssistant:`, <= max_prompt_length) for PPOTrainer."""
+    dataset_rows: List[Dict[str, Any]] = []
+    for row in records:
+        prompt = row["prompt"]
+        input_ids = list(tokenizer.encode(prompt, add_special_tokens=False))[:max_prompt_length]
+        if not input_ids:
+            continue
+        dataset_rows.append(
+            {
+                "input_ids": input_ids,
+                "prompt": prompt,
+                "subset": row.get("subset", "unknown"),
+            }
+        )
+    return dataset_rows
+
+
+def build_dpo_dataset(records: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Format preference pairs for DPOTrainer WITHOUT appending EOS (DPOTrainer adds EOS)."""
+    dataset_rows: List[Dict[str, Any]] = []
+    for row in records:
+        prompt = row.get("prompt")
+        chosen_resp = row.get("chosen_response")
+        rejected_resp = row.get("rejected_response")
+
+        if prompt is None or chosen_resp is None or rejected_resp is None:
+            parsed_c = split_prompt_and_response(row.get("chosen", ""))
+            parsed_r = split_prompt_and_response(row.get("rejected", ""))
+            if parsed_c is None or parsed_r is None:
+                continue
+            prompt, chosen_resp = parsed_c
+            _, rejected_resp = parsed_r
+
+        dataset_rows.append(
+            {
+                "prompt": prompt,
+                "chosen": chosen_resp,
+                "rejected": rejected_resp,
+                "subset": row.get("subset", "unknown"),
+            }
+        )
+    return dataset_rows

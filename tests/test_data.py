@@ -8,6 +8,8 @@ from src.data import (
     CompletionOnlyDataCollator,
     SplitSpec,
     build_data_splits,
+    build_dpo_dataset,
+    build_ppo_prompt_dataset,
     filter_and_format_pairs,
     format_mmlu_item,
     format_truthfulqa_item,
@@ -212,6 +214,29 @@ class TestDataPipeline(unittest.TestCase):
         self.assertEqual(tqa["source"], "truthfulqa")
         self.assertEqual(len(tqa["choices"]), 4)
         self.assertEqual(tqa["choices"][tqa["correct_idx"]], "No")
+
+    def test_build_ppo_and_dpo_datasets(self) -> None:
+        tok = MockTokenizer()
+        records = [
+            {
+                "prompt": "Human: hello world\n\nAssistant:",
+                "chosen_response": " hi there",
+                "rejected_response": " go away",
+                "chosen_sft_text": "Human: hello world\n\nAssistant: hi there<|endoftext|>",
+                "subset": "helpful-base",
+            }
+        ]
+        ppo_ds = build_ppo_prompt_dataset(records, tok, max_prompt_length=256)
+        self.assertEqual(len(ppo_ds), 1)
+        self.assertEqual(ppo_ds[0]["subset"], "helpful-base")
+        self.assertEqual(ppo_ds[0]["input_ids"], tok.encode(records[0]["prompt"]))
+
+        dpo_ds = build_dpo_dataset(records)
+        self.assertEqual(len(dpo_ds), 1)
+        self.assertEqual(dpo_ds[0]["chosen"], " hi there")
+        self.assertEqual(dpo_ds[0]["rejected"], " go away")
+        self.assertNotIn(tok.eos_token, dpo_ds[0]["chosen"])
+        self.assertNotIn(tok.eos_token, dpo_ds[0]["rejected"])
 
 
 if __name__ == "__main__":

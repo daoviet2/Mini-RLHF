@@ -538,3 +538,81 @@ def compute_rm_accuracy(
         }
 
     return result
+
+
+def prepare_value_model_with_peft(
+    model: Any,
+    tokenizer: Any,
+    lora_config: Optional[Any] = None,
+    use_gradient_checkpointing: bool = True,
+    peft_fn: Optional[Callable[..., Any]] = None,
+) -> Any:
+    """Configure a zero-mean RM as a PPO Value Model with LoRA (autocast_adapter_dtype=False)."""
+    ensure_distinct_pad_token(tokenizer, model=model)
+    if getattr(model, "config", None) is not None:
+        model.config.use_cache = False
+
+    if use_gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
+        model.gradient_checkpointing_enable()
+    if hasattr(model, "enable_input_require_grads"):
+        model.enable_input_require_grads()
+
+    if lora_config is not None:
+        if peft_fn is None:
+            from peft import get_peft_model
+
+            peft_fn = get_peft_model
+        model = peft_fn(model, lora_config, autocast_adapter_dtype=False)
+
+    return model
+
+
+def build_value_model(
+    rm_merged_path: str,
+    tokenizer: Any,
+    quantization_config: Optional[Any] = None,
+    lora_config: Optional[Any] = None,
+    torch_dtype: Optional[Any] = None,
+    device_map: Optional[Any] = None,
+    use_gradient_checkpointing: bool = True,
+    trust_remote_code: bool = True,
+) -> Any:
+    """Warm-start PPO Value Model from zero-mean centered `./rm_merged` with LoRA."""
+    import torch
+    from peft import LoraConfig
+    from transformers import AutoModelForSequenceClassification
+
+    if torch_dtype is None:
+        torch_dtype = torch.bfloat16
+    if device_map is None:
+        device_map = {"": 0}
+
+    load_kwargs: Dict[str, Any] = {
+        "num_labels": 1,
+        "torch_dtype": torch_dtype,
+        "device_map": device_map,
+        "trust_remote_code": trust_remote_code,
+    }
+    if quantization_config is not None:
+        load_kwargs["quantization_config"] = quantization_config
+
+    if lora_config is None:
+        lora_config = LoraConfig(
+            r=16,
+            lora_alpha=32,
+            lora_dropout=0.05,
+            bias="none",
+            task_type="SEQ_CLS",
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+            modules_to_save=["score"],
+        )
+
+    value_model = AutoModelForSequenceClassification.from_pretrained(
+        rm_merged_path, **load_kwargs
+    )
+    return prepare_value_model_with_peft(
+        model=value_model,
+        tokenizer=tokenizer,
+        lora_config=lora_config,
+        use_gradient_checkpointing=use_gradient_checkpointing,
+    )
